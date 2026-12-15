@@ -684,7 +684,7 @@ export const tools: Tool[] = [
   {
     name: "propose_knowledge",
     description:
-      "Contribute a durable knowledge doc back to a project; it works from any Standup-launched session. " +
+      "Contribute durable knowledge. This works from any Standup-launched session or authenticated MCP client. " +
       "Propose only durable, non-obvious facts " +
       "the next agent could not recover by grepping the code: an architectural fact, a gotcha, a " +
       "decision and its reason, a convention. Prefer updating an existing doc — search_knowledge " +
@@ -696,7 +696,8 @@ export const tools: Tool[] = [
       "must not carry code review ids, commit SHAs, dates or deploy/validation status. " +
       "Propose facts about the code as it is on the default branch; if a fact only holds on your unmerged " +
       "branch, say so in the body (e.g. 'on branch X, not yet merged') or propose it after merge. " +
-      "BY DEFAULT it is published immediately as searchable project knowledge at reduced confidence, " +
+      "A proposal outside a tracked session is saved for review in its explicit project or Scratch. " +
+      "Otherwise it is published immediately as searchable project knowledge at reduced confidence, " +
       "and a background fact-check against the repository raises it to full confidence (or marks it " +
       "disputed). The response lists the nearest existing docs. A proposal that is a copy of a published " +
       "doc (same body, give or take whitespace, markdown or title case) is REFUSED and nothing is written: " +
@@ -746,6 +747,15 @@ export const tools: Tool[] = [
             "Optional target project id the doc belongs to. Knowledge often crosses project " +
             "boundaries — set this to contribute a doc ABOUT a different project than the one you are " +
             "working in. Defaults to your own session's project when omitted.",
+        },
+        project_links: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional registered projects to associate with the note for retrieval ranking. These links do not change who can access it.",
+        },
+        repo_path: {
+          type: "string",
+          description: "Optional absolute path to the source checkout for local authenticated MCP use. The collector reads its Git origin and commit.",
         },
         scope: {
           type: "string",
@@ -2182,6 +2192,8 @@ async function dispatch(
         source_kind: sourceKind,
         scope,
         project,
+        project_links: args.project_links as string[] | undefined,
+        repo_path: args.repo_path as string | undefined,
         request_human_review: requestHumanReview,
       };
       const result = await postJsonRetrying<{
@@ -2223,6 +2235,8 @@ async function dispatch(
           (result.hint ? `\n${result.hint}` : "");
       } else if (result.suppressedDupOf) {
         text = `Proposal "${result.slug}" duplicated the existing doc "${result.suppressedDupOf}", so nothing new was published — that doc already covers it.`;
+      } else if (result.published === false) {
+        text = result.hint ?? `Draft "${result.slug}" saved for human review.`;
       } else {
         text =
           `Knowledge "${result.slug}" published — searchable now at reduced confidence until its ` +

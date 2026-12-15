@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import type { CollectorSlot } from "@standup/shared/topology";
-import { basename, dirname, join, resolve, sep } from "path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "path";
 import { randomUUID } from "crypto";
 import { existsSync } from "fs";
 import { homedir } from "os";
@@ -331,6 +331,8 @@ import {
   readKnowledgeFile,
   writeKnowledgeFile,
   updateDocFrontmatter,
+  readProjectLinks,
+  repositoryKey,
   deleteKnowledgeFile,
   acceptDraftFile,
   archiveDocVersion,
@@ -3546,6 +3548,9 @@ export function createServer(
         body: body.body,
         tags: body.tags ?? existing.tags,
         generatedFromSha: existing.generatedFromSha,
+        sourceAuthor: existing.sourceAuthor,
+        sourceRepo: existing.sourceRepo,
+        projectLinks: existing.projectLinks,
         generatedAt: existing.generatedAt,
         generatedByLaunchId: existing.generatedByLaunchId,
         replacesSlug: existing.replacesSlug,
@@ -3667,6 +3672,10 @@ export function createServer(
     if (!draft || isAnotherUsersDraft(c, projectId, draft)) {
       return c.json({ error: "Not found" }, 404);
     }
+    if (draft.sourceAuthor) {
+      const refused = humanRefusal(c, "accept a draft from an untracked author");
+      if (refused) return refused;
+    }
     // A playbook is kept only as it was checked: the draft is re-read from
     // disk first, and must still be the text whose hash the keeper pinned.
     const keptPlaybook = draft.sourceKind === PLAYBOOK_SOURCE_KIND;
@@ -3741,6 +3750,8 @@ export function createServer(
           tags: body.tags ?? draft.tags,
           scope: target?.scope,
           ownerUser: target?.ownerUser,
+          projectLinks: target?.projectLinks,
+          sourceRepo: target?.sourceRepo,
           ...(versioned ? { validFrom: mergedAt } : {}),
         });
       } catch (err) {
@@ -3917,6 +3928,10 @@ export function createServer(
     const pending = (knowledgeSync?.getDrafts(projectId) ?? []).filter(
       (d) => !isAnotherUsersDraft(c, projectId, d)
     );
+    if (pending.some((draft) => draft.sourceAuthor)) {
+      const refused = humanRefusal(c, "accept drafts from untracked authors");
+      if (refused) return refused;
+    }
 
     const accepted: string[] = [];
     // The accepted docs' text, kept so contradiction detection can run over them
@@ -4210,6 +4225,99 @@ export function createServer(
       ? null
       : c.json({ error: "project id and slug must each be a single path segment" }, 400);
 
+  function registeredKnowledgeProject(id: string): boolean {
+    return id !== GLOBAL_PROJECT_ID && id !== SCRATCH_PROJECT_ID && !!getProject(store.db, id);
+  }
+
+  async function knowledgeLinkCandidates(project: Project, audience: ScopeAudience, includeLinked = false) {
+    const repos = await Promise.all(project.repos.map((repo) => gitSourceRepo(repo.replace(/^~(?=$|\/)/, homeDir()))));
+    await knowledgeSync?.syncDirty();
+    const byId = new Map<string, KnowledgeDoc>();
+    for (const repo of repos) {
+      if (!repo) continue;
+      for (const doc of knowledgeStore.getDocsBySourceRepo(repo)) {
+        const alreadyLinked = doc.projectLinks?.includes(project.id);
+        const canLink = !alreadyLinked && (doc.projectLinks?.length ?? 0) < 32;
+        if (doc.projectId !== project.id && (canLink || (includeLinked && alreadyLinked)) && isDocInAudience(doc, audience)) {
+          byId.set(doc.id, doc);
+        }
+      }
+    }
+    return byId;
+  }
+
+  app.get("/api/projects/:id/knowledge-link-candidates", async (c) => {
+    const refused = humanRefusal(c, "view knowledge link candidates");
+    if (refused) return refused;
+    const id = c.req.param("id");
+    const project = registeredKnowledgeProject(id) ? getProject(store.db, id) : null;
+    if (!project) return c.json({ error: "Not found" }, 404);
+    const candidates = await knowledgeLinkCandidates(project, resolveBrowseAudience(c, id));
+    const docs = [...candidates.values()].map(({ id, projectId, slug, title, projectLinks }) => ({
+      id, projectId, slug, title, projectLinks: projectLinks ?? [],
+    }));
+    return c.json({ docs });
+  });
+
+  app.post("/api/projects/:id/knowledge-links", async (c) => {
+    const refused = humanRefusal(c, "link existing knowledge");
+    if (refused) return refused;
+    const id = c.req.param("id");
+    const project = registeredKnowledgeProject(id) ? getProject(store.db, id) : null;
+    if (!project) return c.json({ error: "Not found" }, 404);
+    const { docIds } = await c.req.json<{ docIds?: unknown }>();
+    if (!Array.isArray(docIds) || docIds.length > 100 || docIds.some((docId) => typeof docId !== "string")) {
+      return c.json({ error: "docIds must be an array of at most 100 document IDs" }, 400);
+    }
+    const candidates = await knowledgeLinkCandidates(project, resolveBrowseAudience(c, id), true);
+    const ids = [...new Set<string>(docIds)];
+    if (ids.some((docId) => !candidates.has(docId))) {
+      return c.json({ error: "A selected document is no longer eligible. Refresh the candidate list." }, 409);
+    }
+    let linked = 0;
+    for (const docId of ids) {
+      const doc = candidates.get(docId)!;
+      const latest = await readKnowledgeFile(knowledgeDir, doc.projectId, doc.slug);
+      if (!latest || !isDocInAudience({ ...latest, projectId: doc.projectId }, resolveBrowseAudience(c, id))) continue;
+      if (latest.projectLinks?.includes(id)) continue;
+      const links = [...new Set([...(latest.projectLinks ?? []), id])];
+      if (links.length > 32) continue;
+      if (!(await updateDocFrontmatter(knowledgeDir, doc.projectId, doc.slug, { project_links: links }))) continue;
+      await knowledgeSync?.syncProject(doc.projectId);
+      linked++;
+    }
+    return c.json({ linked });
+  });
+
+  app.put("/api/projects/:id/knowledge/:slug/project-links", async (c) => {
+    const unsafe = unsafeDocPath(c);
+    if (unsafe) return unsafe;
+    const refused = humanRefusal(c, "edit knowledge project links");
+    if (refused) return refused;
+    const projectId = c.req.param("id");
+    const slug = c.req.param("slug");
+    const doc = await readKnowledgeFile(knowledgeDir, projectId, slug);
+    if (!doc || !isDocInAudience({ ...doc, projectId }, resolveBrowseAudience(c, projectId))) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    const { projectLinks } = await c.req.json<{ projectLinks?: unknown }>();
+    if (!validKnowledgeLinks(projectLinks)) {
+      return c.json({ error: "projectLinks must be an array of registered project IDs" }, 400);
+    }
+    const links = [...new Set(projectLinks)];
+    if (!(await updateDocFrontmatter(knowledgeDir, projectId, slug, { project_links: links }))) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    await knowledgeSync?.syncProject(projectId);
+    return c.json({ projectLinks: links });
+  });
+
+  function validKnowledgeLinks(value: unknown): value is string[] {
+    return Array.isArray(value) && value.length <= 32 && value.every(
+      (id) => typeof id === "string" && registeredKnowledgeProject(id)
+    );
+  }
+
   app.get("/api/projects/:id/knowledge/:slug", async (c) => {
     const unsafe = unsafeDocPath(c);
     if (unsafe) return unsafe;
@@ -4371,6 +4479,9 @@ export function createServer(
             ? "agent"
             : existing?.originClass,
         sourceSessionId: existing?.sourceSessionId,
+        sourceAuthor: existing?.sourceAuthor,
+        sourceRepo: existing?.sourceRepo,
+        projectLinks: existing?.projectLinks,
         // Round-tripped for the same reason as the provenance fields (roadmap
         // r2): a plain text edit must not silently reset a doc's source kind or
         // its confidence/freshness stamp — except a refuted doc, whose
@@ -9811,12 +9922,14 @@ export function createServer(
   // the agent writing a file directly. Returns null (not a thrown error) on
   // any failure so a git hiccup degrades to an unstamped draft rather than
   // losing the draft's content.
-  async function gitHeadSha(cwd: string): Promise<string | null> {
+  async function gitKnowledgeLine(cwd: string | undefined, args: string[]): Promise<string | null> {
+    if (!cwd) return null;
     try {
-      const proc = Bun.spawn(["git", "rev-parse", "HEAD"], {
+      const proc = Bun.spawn(["git", ...args], {
         cwd,
         stdout: "pipe",
-        stderr: "pipe",
+        stderr: "ignore",
+        signal: AbortSignal.timeout(5000),
       });
       const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
       return proc.exitCode === 0 ? stdout.trim() : null;
@@ -9825,8 +9938,13 @@ export function createServer(
     }
   }
 
+  async function gitSourceRepo(cwd: string | undefined): Promise<string | undefined> {
+    const remote = await gitKnowledgeLine(cwd, ["config", "--local", "--get", "remote.origin.url"]);
+    return remote ? repositoryKey(remote) : undefined;
+  }
+
   app.post("/api/knowledge/propose", async (c) => {
-    const { session_id, cwd, slug: requestedSlug, title, body, tags: rawTags, source_kind, scope, project, request_human_review } =
+    const { session_id, cwd, slug: requestedSlug, title, body, tags: rawTags, source_kind, scope, project, request_human_review, project_links, repo_path } =
       await c.req.json<{
         session_id?: string;
         cwd: string;
@@ -9838,20 +9956,32 @@ export function createServer(
         scope?: string;
         project?: string;
         request_human_review?: boolean;
+        project_links?: unknown;
+        repo_path?: unknown;
       }>();
 
-    // Any TRACKED session may propose — the only hard requirement is that we can
-    // attribute the doc to a real session. This gate only resolves the doc's
-    // project, source sha, and provenance; whether it publishes immediately
-    // (the default) or waits for a human (request_human_review) is decided at the
-    // tail below. Reject only when NO session resolves — an unregistered caller
-    // has nothing to attribute the doc to.
-    const session = resolveCallingSession(session_id, cwd);
-    if (!session) {
+    const suppliedToken = c.req.header("x-standup-write-token");
+    const local = tokenMatches(suppliedToken, localWriteToken);
+    const verifiedUser = local
+      ? hostUserAlias()
+      : c.req.header(config.userIdentifier.header) && hasTrustedIdentity(c) ? scopingUser(c) : undefined;
+    const candidateSession = resolveCallingSession(session_id, cwd);
+    const sessionOwner = responsibleAlias(store.db, candidateSession);
+    if (candidateSession && sessionOwner && verifiedUser && sessionOwner !== verifiedUser) {
+      return c.json({ error: "The knowledge proposal cannot be attributed to this session." }, 403);
+    }
+    const session = candidateSession;
+    if (!session && !verifiedUser) {
       return c.json(
-        { error: `No active session found for cwd "${cwd}". Is the collector running and did this session register at startup?` },
-        400
+        { error: "A tracked session or an authenticated knowledge author is required." },
+        403
       );
+    }
+    if (project_links !== undefined && (!verifiedUser || !validKnowledgeLinks(project_links))) {
+      return c.json({ error: "project_links requires an authenticated author and registered project IDs." }, 400);
+    }
+    if (repo_path !== undefined && (!local || typeof repo_path !== "string" || !isAbsolute(repo_path))) {
+      return c.json({ error: "repo_path requires a local authenticated author and an absolute repository path." }, 400);
     }
 
     // A running launch is preferred when one exists for this worktree: its
@@ -9862,8 +9992,12 @@ export function createServer(
     // falls back to the tracked session itself. Keyed on cwd (the launch's
     // worktree), not session_id, so an unrelated session can't claim another
     // launch's slot.
-    const foundLaunch = findLaunchByCwd(store.db, cwd);
+    const foundLaunch = session ? findLaunchByCwd(store.db, session.cwd ?? cwd) : null;
     const launch = foundLaunch && foundLaunch.status === "running" ? foundLaunch : null;
+    const launchOwner = launch?.sessionId ? responsibleAlias(store.db, getSession(store.db, launch.sessionId)) : undefined;
+    if (launchOwner && verifiedUser && launchOwner !== verifiedUser) {
+      return c.json({ error: "The knowledge proposal cannot be attributed to this launch." }, 403);
+    }
 
     if (!isValidSlug(requestedSlug)) {
       return c.json(
@@ -9921,14 +10055,18 @@ export function createServer(
     // but `"" ?? …` treats "" as present, so an empty-string project would
     // escape both and land an orphaned draft under project id "".
     const targetProject = project?.trim() || undefined;
+    if (!session && (targetProject === GLOBAL_PROJECT_ID || scope === "global")) {
+      return c.json({ error: "An untracked author may propose to scratch or a registered project with project scope." }, 403);
+    }
     if (targetProject && !getProject(store.db, targetProject)) {
       return c.json({ error: `Unknown target project "${targetProject}".` }, 404);
     }
     const sessionHome = launch
       ? { projectId: launch.projectId, warning: undefined }
-      : resolveCallingProject(session, cwd);
+      : session ? resolveCallingProject(session, cwd) : { projectId: SCRATCH_PROJECT_ID, warning: undefined };
     let projectId = targetProject ?? sessionHome.projectId;
     const projectWarning = targetProject ? undefined : sessionHome.warning;
+    const portable = !session && projectId === SCRATCH_PROJECT_ID;
 
     // Homing a doc under the reserved GLOBAL corpus reaches EVERY project's agents
     // (scopeAudienceSql's reserved-corpus disjunct), so it is an audience-widening
@@ -9965,27 +10103,31 @@ export function createServer(
 
     // Stamp the sha from the launch's worktree when running there, else the
     // tracked session's own cwd.
-    const worktreeRoot = launch?.worktreePath ?? session.cwd ?? cwd;
-    const generatedFromSha = await gitHeadSha(worktreeRoot);
+    const worktreeRoot = (typeof repo_path === "string" ? repo_path : undefined)
+      ?? launch?.worktreePath ?? session?.cwd ?? (local ? cwd : undefined);
+    const [generatedFromSha, sourceRepo] = await Promise.all([
+      gitKnowledgeLine(worktreeRoot, ["rev-parse", "--verify", "HEAD"]),
+      verifiedUser ? gitSourceRepo(worktreeRoot) : undefined,
+    ]);
     // The fact-check runs against a checkout of the project the doc is about,
     // resolved from the doc (see knowledge-verify-repos.ts): the proposer's for
     // a doc about its own project, the target's repo for a doc about another,
     // and for a global or scratch doc those of the proposer's project and of
     // the projects its body names.
-    const verifyRepo = resolveVerificationRepo({
+    const verifyRepo = (worktreeRoot || !portable) ? resolveVerificationRepo({
       targetProject: projectId,
       proposerProject: sessionHome.projectId,
       proposerRepo: worktreeRoot,
       body,
       ...dbVerificationInputs(store.db),
-    });
+    }) : { repo: null, reason: "No verified source checkout is available." } as const;
 
     // Non-fatal: warn on filesystem path pointers the body embeds that do not
     // resolve here (a foreign-machine absolute path, or a repo-relative path that
     // is not present under the worktree). A dead pointer makes a documented
     // fallback unusable; surfaced as `warnings` on the response rather than
     // blocking the proposal.
-    const pathWarnings = detectDeadPathPointers(body, worktreeRoot);
+    const pathWarnings = detectDeadPathPointers(body, worktreeRoot ?? "");
     // A "not yet merged" claim that names no branch cannot be expired when the
     // work lands, so the proposer is asked to name it.
     const unmergedWarning = unnamedUnmergedWarning(body);
@@ -10016,7 +10158,11 @@ export function createServer(
     }
 
     // The session the doc is attributed to (and that owns it for an update).
-    const authoringSessionId = launch ? (launch.sessionId ?? session.id) : session.id;
+    const authoringSessionId = launch?.sessionId ?? session?.id;
+    const proposalAuthor = !session ? verifiedUser : undefined;
+    const capKey = authoringSessionId ?? `authenticated:${proposalAuthor}`;
+    const belongsToAuthor = (doc: KnowledgeDocFile): boolean =>
+      !!proposalAuthor && doc.sourceAuthor === proposalAuthor && doc.sourceRepo === sourceRepo;
 
     // A proposal over a doc this session did not write — a human's, another
     // session's — never publishes over it. It becomes a review draft that
@@ -10025,7 +10171,7 @@ export function createServer(
     const reviewReason = (doc: KnowledgeDocFile): string | null => {
       if (doc.originClass !== "agent") return "it is owner-written";
       const own =
-        (!!doc.sourceSessionId && doc.sourceSessionId === authoringSessionId) ||
+        (!!doc.sourceSessionId && doc.sourceSessionId === authoringSessionId) || belongsToAuthor(doc) ||
         (doc.scope === "user" && !!doc.ownerUser && doc.ownerUser === actingAlias(c));
       return own ? null : "another session wrote it";
     };
@@ -10041,8 +10187,11 @@ export function createServer(
       if (launch && draft.generatedByLaunchId === launch.id) return true;
       if (draft.generatedByLaunchId || !knowledgeDir) return false;
       const file = await readKnowledgeFile(join(knowledgeDir, projectId), ".drafts", draftSlug);
-      return !!file?.sourceSessionId && file.sourceSessionId === authoringSessionId;
+      return !!file && ((!!file.sourceSessionId && file.sourceSessionId === authoringSessionId) || belongsToAuthor(file));
     };
+    if (!session && knowledgeSync?.getDraft(projectId, slug) && !(await isOwnPendingDraft(slug))) {
+      return c.json({ error: slugUnavailable(slug) }, 409);
+    }
     let autoReview: { replaces: string; reason: string } | null = null;
     if (existingDoc && !request_human_review) {
       const reason = reviewReason(existingDoc);
@@ -10073,7 +10222,7 @@ export function createServer(
       // the acting caller.
       const { scope: authoredScope, ownerUser: authoredOwner } = resolveAuthoredAudience(c, {
         projectId,
-        requestedScope: isValidScope(scope) ? scope : undefined,
+        requestedScope: !session ? "project" : isValidScope(scope) ? scope : undefined,
         existing,
       });
 
@@ -10207,8 +10356,8 @@ export function createServer(
     const replacesSlug = existingDoc ? slug : undefined;
     // Past the session's daily auto-publish cap a proposal that would publish
     // is saved as a review draft instead.
-    const capped = !request_human_review && !autoReview && autoPublishCap.reached(authoringSessionId);
-    const reviewOnly = request_human_review || !!autoReview || capped;
+    const capped = !request_human_review && !autoReview && autoPublishCap.reached(capKey);
+    const reviewOnly = !session || request_human_review || !!autoReview || capped;
     const reviewFields = autoReview
       ? {
           published: false,
@@ -10224,7 +10373,11 @@ export function createServer(
             capped: true,
             hint: [autoPublishCap.message(), closeHint].filter(Boolean).join(" "),
           }
-        : closeHint
+        : !session
+          ? { published: false, hint: portable
+              ? "Saved as a draft in Scratch for review. Its repository can be linked to a project once the note is accepted."
+              : `Saved as a draft in ${projectId} for review.` }
+          : closeHint
           ? { hint: closeHint }
           : {};
 
@@ -10245,6 +10398,9 @@ export function createServer(
         // hand-written frontmatter. An agent proposed it: 'agent', never the
         // fail-closed 'untrusted' default.
         sourceSessionId: authoringSessionId,
+        sourceAuthor: proposalAuthor,
+        sourceRepo: sourceRepo ?? existingDoc?.sourceRepo,
+        projectLinks: readProjectLinks(project_links) ?? existingDoc?.projectLinks,
         originClass: "agent",
         // Source kind (roadmap r2/r8). The proposer classifies the draft as
         // code/product/spec/decision/runbook; an omitted kind is stored
@@ -10300,7 +10456,7 @@ export function createServer(
       // on the one pipe both the web feed and Slack's feedLine read.
       // (publishDraft's emitKnowledgeChange is project-scoped and attributes the
       // AUTHORING launch's session, which may not be this calling session.)
-      emitTerminalCheckpoint(
+      if (session) emitTerminalCheckpoint(
         session.id,
         "self-reported",
         `📚 Published knowledge — ${title.trim()}`
@@ -10319,7 +10475,7 @@ export function createServer(
           ...warningFields,
         });
       }
-      autoPublishCap.record(authoringSessionId);
+      autoPublishCap.record(capKey);
       return c.json({
         ok: true,
         slug,
@@ -10401,7 +10557,7 @@ export function createServer(
     // checkpoint on the proposing session — the one pipe both the web feed and
     // Slack's feedLine already read — where it surfaces un-collapsed and is
     // persisted (survives reload) rather than being a live-only nudge.
-    emitTerminalCheckpoint(session.id, "self-reported", `📚 Proposed knowledge — ${title.trim()}`);
+    if (session) emitTerminalCheckpoint(session.id, "self-reported", `📚 Proposed knowledge — ${title.trim()}`);
 
     return c.json({ ok: true, slug, nearest: nearest.map(nearestSummary), ...reviewFields, ...warningFields });
   });

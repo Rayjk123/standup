@@ -3,7 +3,8 @@ import { useNavigate } from "react-router-dom";
 import { LuArrowLeft } from "react-icons/lu";
 import { alpha, theme } from "./theme";
 import { Markdown } from "./Markdown";
-import { lineDiff } from "@standup/shared";
+import { lineDiff, type Project } from "@standup/shared";
+import { KnowledgeProjectLinks } from "./KnowledgeProjectLinks";
 import {
   type DocScope,
   type ProjectScope,
@@ -39,6 +40,8 @@ interface KnowledgeDoc {
   tags: string[];
   updatedAt: string;
   generatedFromSha?: string;
+  projectLinks?: string[];
+  sourceRepo?: string;
   generatedAt?: string;
   // Optional, not just nullable: DocEditor constructs a KnowledgeDoc-shaped
   // object for an in-review draft without ever fetching staleness for it.
@@ -65,6 +68,7 @@ interface KnowledgeDoc {
 }
 
 interface SearchResult {
+  projectId?: string;
   // Stable doc id — the React key. Two projects can hold docs with the same
   // slug, so slug is not unique across a cross-project result set; id is.
   id: string;
@@ -213,13 +217,16 @@ function timeAgo(iso: string): string {
  */
 export function KnowledgePanel({
   projectId,
+  projects,
   repos = [],
   knowledgeScope,
   draftSignal,
   openSlug,
   onOpenConsumed,
+  onInspect,
 }: {
   projectId: string;
+  projects: Pick<Project, "id" | "name">[];
   repos?: string[];
   // The project's stored default knowledge scope (undefined = no override).
   // Editable here via the small project-default control; a change PATCHes the
@@ -232,6 +239,7 @@ export function KnowledgePanel({
   // intent so closing the detail returns to the list rather than reopening it.
   openSlug?: string;
   onOpenConsumed?: () => void;
+  onInspect: (doc: { projectId: string; slug: string; title: string }) => void;
 }) {
   const navigate = useNavigate();
   const [docs, setDocs] = useState<KnowledgeDoc[]>([]);
@@ -240,6 +248,7 @@ export function KnowledgePanel({
   const [editingDraftSlug, setEditingDraftSlug] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [query, setQuery] = useState("");
+  const [searchAll, setSearchAll] = useState(false);
   const [results, setResults] = useState<SearchResult[] | null>(null);
   // Cross-project graph neighbors per doc id, loaded on demand from the "related"
   // affordance; the set tracks which are open (undefined = not yet loaded).
@@ -302,6 +311,7 @@ export function KnowledgePanel({
     setCreating(false);
     setResults(null);
     setQuery("");
+    setSearchAll(false);
     setMergeSlug(null);
     void load();
     void loadDrafts();
@@ -446,15 +456,17 @@ export function KnowledgePanel({
     const res = await fetch("/api/knowledge/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      // This panel is scoped to one project — it presents itself as "this
-      // project's knowledge". The server's default corpus is "all" (the
-      // cross-project agent recall), so the scope must be requested
-      // explicitly here, or a sibling project's docs would surface unlabeled
-      // inside what reads as the project's own search.
-      body: JSON.stringify({ cwd: "", project: projectId, query, corpus: "project" }),
+      body: JSON.stringify({ cwd: "", project: projectId, query, corpus: searchAll ? "all" : "project" }),
     });
     const data = await res.json();
     setResults(data.results ?? []);
+  }
+
+  function openResult(result: SearchResult) {
+    const canonicalProject = result.projectId ?? projectId;
+    const localDoc = canonicalProject === projectId ? findDocBySlug(docs, result.slug) : undefined;
+    if (localDoc) setEditing(localDoc);
+    else onInspect({ projectId: canonicalProject, slug: result.slug, title: result.title });
   }
 
   // Toggle a result's cross-project graph neighbors, fetching them lazily the
@@ -701,6 +713,20 @@ export function KnowledgePanel({
         busy={busy}
         error={error}
         defaultScope={projectScope}
+        projectLinks={editing && (
+          <KnowledgeProjectLinks
+            key={`${projectId}/${editing.slug}`}
+            projectId={projectId}
+            slug={editing.slug}
+            metadata={editing}
+            projects={projects}
+            onSaved={(projectLinks) => {
+              const updated = { ...editing, projectLinks };
+              setEditing(updated);
+              setDocs((rows) => rows.map((row) => row.slug === updated.slug ? updated : row));
+            }}
+          />
+        )}
         onSave={save}
         onDelete={editing ? () => remove(editing.slug) : undefined}
         onCancel={() => {
@@ -1224,7 +1250,7 @@ export function KnowledgePanel({
       {/* Search first: checking what agents will retrieve is the more
           frequent task, and it's the only way to verify knowledge is
           reachable rather than merely present. */}
-      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+      <div style={{ display: "flex", gap: 8 }}>
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -1235,7 +1261,7 @@ export function KnowledgePanel({
               setResults(null);
             }
           }}
-          placeholder="Search this project's knowledge as an agent would…"
+          placeholder={searchAll ? "Search knowledge across projects…" : "Search this project's knowledge…"}
           style={field}
         />
         <button
@@ -1255,6 +1281,17 @@ export function KnowledgePanel({
           + New doc
         </button>
       </div>
+      <label style={{ display: "inline-flex", alignItems: "center", gap: 5, margin: "7px 0 16px", fontSize: 12, color: theme.dim }}>
+        <input
+          type="checkbox"
+          checked={searchAll}
+          onChange={(e) => {
+            setSearchAll(e.currentTarget.checked);
+            setResults(null);
+          }}
+        />
+        Search across projects and prioritize links to this project
+      </label>
 
       {results !== null && (
         <div style={{ marginBottom: 18 }}>
@@ -1269,26 +1306,20 @@ export function KnowledgePanel({
             </div>
           ) : (
             results.map((r) => (
-              // A whole-card open into the same detail the doc-list card opens
-              // (the DocEditor), resolving the result's slug to the loaded doc.
               // A div (not a button) so the nested "related ↔" button is valid
               // HTML; keyboard-openable to match the doc-list card.
               <div
                 key={r.id}
                 role="button"
                 tabIndex={0}
-                onClick={() => {
-                  const doc = findDocBySlug(docs, r.slug);
-                  if (doc) setEditing(doc);
-                }}
+                onClick={() => openResult(r)}
                 onKeyDown={(e) => {
                   // Only Enter on the card ITSELF opens the editor. An Enter
                   // forwarded from the nested "related ↔" toggle bubbles up to
                   // here too (click-level stopPropagation doesn't stop the
                   // keydown), and must not also yank the reader into the editor.
                   if (!cardOpensOnEnter(e.key, e.target === e.currentTarget)) return;
-                  const doc = findDocBySlug(docs, r.slug);
-                  if (doc) setEditing(doc);
+                  openResult(r);
                 }}
                 style={{
                   background: theme.surface,
@@ -1302,6 +1333,7 @@ export function KnowledgePanel({
                 <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
                   <span style={{ fontSize: 12.5, fontWeight: 600 }}>{r.title}</span>
                   <span style={{ fontFamily: theme.mono, fontSize: 10, color: theme.faint }}>
+                    {r.projectId && r.projectId !== projectId ? `${projects.find((candidate) => candidate.id === r.projectId)?.name ?? r.projectId} · ` : ""}
                     {r.slug} · {r.source} · {r.score.toFixed(2)}
                   </span>
                 </div>
@@ -1644,6 +1676,7 @@ function DocEditor({
   // and carried through accept — a control the draft PUT would ignore is worse
   // than no control.
   showScope = true,
+  projectLinks,
   // The scope a NEW doc starts at — the project's default, so authoring in a
   // global-default project pre-selects global. An existing doc uses its own
   // scope instead.
@@ -1663,6 +1696,7 @@ function DocEditor({
   onDelete?: () => void;
   onCancel: () => void;
   showScope?: boolean;
+  projectLinks?: React.ReactNode;
   defaultScope?: DocScope;
 }) {
   const [slug, setSlug] = useState(doc?.slug ?? "");
@@ -1789,9 +1823,9 @@ function DocEditor({
               ))}
             </select>
             <div style={{ fontSize: 11.5, color: theme.faint, marginTop: 5 }}>
-              project = this project only (the default). global promotes the doc to
-              the whole corpus. my knowledge scopes it to you — your agents retrieve
-              it while others can still view it.
+              Project scope limits agent retrieval to this project and its related projects.
+              Global scope is available across projects. My knowledge is visible to you
+              and your authorized agents.
               {scope === "user" && (
                 <>
                   {" "}
@@ -1805,6 +1839,8 @@ function DocEditor({
             </div>
           </div>
         )}
+
+        {projectLinks}
 
         <div>
           <span style={label}>Body — markdown</span>

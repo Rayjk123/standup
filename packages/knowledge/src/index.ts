@@ -17,6 +17,7 @@ export type {
   CodeSymbolRow,
 } from "./store.js";
 export { KnowledgeLoader } from "./loader.js";
+export { readProjectLinks, repositoryKey } from "./project-links.js";
 export {
   searchKnowledge,
   searchKnowledgeWithGraph,

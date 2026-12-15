@@ -4,11 +4,14 @@ import { realpathSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
-import { createStore, createSession, createLaunch, upsertProject, touchUser } from "@standup/store";
+import { assignSessionOwner, createStore, createSession, createLaunch, upsertProject, touchUser } from "@standup/store";
 import type { Store } from "@standup/store";
 import { searchKnowledge, writeKnowledgeFile, KnowledgeLoader, KnowledgeStore } from "@standup/knowledge";
 import { DEFAULT_IDENTITY_HEADER, GLOBAL_PROJECT_ID } from "@standup/shared";
-import { createServer } from "./server.js";
+import { OWNER_TOKEN_HEADER } from "@standup/shared/owner-token";
+import { createServer, setLocalWriteToken } from "./server.js";
+import { activeOwnerSecrets } from "./owner-secret.js";
+import { handleToolCall } from "../../mcp/src/tools.js";
 import { KnowledgeSync } from "./knowledge-sync.js";
 import type { DraftVerification } from "./draft-verify.js";
 import { UNNAMED_UNMERGED_WARNING } from "./knowledge-repo-claims.js";
@@ -16,8 +19,8 @@ import { UNNAMED_UNMERGED_WARNING } from "./knowledge-repo-claims.js";
 /**
  * propose_knowledge's collector-side gate resolves the doc's project and
  * provenance from the calling launch OR, when there is no running launch, the
- * calling session. The only hard requirement is a resolvable session to
- * attribute the doc to. These exercise POST /api/knowledge/propose directly (not
+ * calling session. Outside a session an authenticated author can save a review
+ * draft. Most tests exercise POST /api/knowledge/propose directly (not
  * through the MCP tool, which packages/mcp does not hot-reload — see runbook.md)
  * to confirm any running launch (ordinary or bootstrap) can contribute, that a
  * monitored session with no launch can too (falling back to its own project),
@@ -184,14 +187,124 @@ describe("POST /api/knowledge/propose", () => {
       }),
     });
 
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(403);
     const json = (await res.json()) as { error: string };
-    expect(json.error).toMatch(/no active session/i);
+    expect(json.error).toMatch(/authenticated knowledge author/i);
 
     // Nothing should have been written to disk at all.
     await expect(readdir(join(knowledgeDir, PROJECT_ID, ".drafts"))).rejects.toThrow();
 
     store.close();
+  });
+
+  test("MCP saves an attributed portable draft, then registration links its accepted doc in place", async () => {
+    const store = setUpStore();
+    const knowledgeDir = await tempKnowledgeDir();
+    const worktree = await tempGitWorktree();
+    cleanupDirs.push(knowledgeDir, worktree);
+    expect(Bun.spawnSync(["git", "remote", "add", "origin", "https://test-user:example-password@github.com/acme/portable.git"], {
+      cwd: worktree,
+    }).exitCode).toBe(0);
+    const sha = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: worktree }).stdout.toString().trim();
+    const knowledgeSync = new KnowledgeSync(store.db, knowledgeDir, null);
+    const app = serverWith(store, () => {}, knowledgeSync, knowledgeDir);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
+    const token = randomUUID();
+    const oldToken = process.env.STANDUP_WRITE_TOKEN;
+    process.env.STANDUP_WRITE_TOKEN = token;
+    setLocalWriteToken(token);
+    const path = "/api/projects/scratch/knowledge/drafts/portable-note";
+    const authenticated = { "Content-Type": "application/json", [OWNER_TOKEN_HEADER]: activeOwnerSecrets().ownerToken };
+    try {
+      const result = await handleToolCall("propose_knowledge", {
+        slug: "portable-note",
+        title: "Portable recommendation",
+        body: "Keep retention control independent of queue depth.",
+        repo_path: worktree,
+        project_links: [],
+      }, server.url.toString().replace(/\/$/, ""));
+      expect(result.content[0]?.text).toContain("Saved as a draft in Scratch");
+      const pending = knowledgeSync.getDraft("scratch", "portable-note");
+      expect(pending?.sourceAuthor).toBeTruthy();
+      expect(pending?.sourceRepo).toBe("github.com/acme/portable");
+      expect(pending?.generatedFromSha).toBe(sha);
+      expect(await new KnowledgeStore(store.db).getDoc("scratch", "portable-note")).toBeNull();
+      expect((await app.request(`${path}/accept`, { method: "POST" })).status).toBe(403);
+      expect((await app.request(`${path}/accept`, { method: "POST", headers: authenticated })).status).toBe(200);
+      const original = new KnowledgeStore(store.db).getDoc("scratch", "portable-note");
+      expect(original?.scope).toBe("project");
+      expect(original?.projectLinks).toEqual([]);
+      expect(original?.generatedFromSha).toBe(sha);
+      const projectId = "portable-registered";
+      const registered = await app.request("/api/projects", {
+        method: "POST",
+        headers: authenticated,
+        body: JSON.stringify({ id: projectId, name: "Portable Registered", repos: [worktree], branch: "main" }),
+      });
+      expect(registered.status).toBe(201);
+      const candidatesPath = `/api/projects/${projectId}/knowledge-link-candidates`;
+      expect((await app.request(candidatesPath)).status).toBe(403);
+      const candidates = await app.request(candidatesPath, { headers: authenticated });
+      expect(await candidates.json()).toEqual({
+        docs: [{
+          id: original?.id,
+          projectId: "scratch",
+          slug: "portable-note",
+          title: "Portable recommendation",
+          projectLinks: [],
+        }],
+      });
+      const linked = await app.request(`/api/projects/${projectId}/knowledge-links`, {
+        method: "POST",
+        headers: authenticated,
+        body: JSON.stringify({ docIds: [original?.id] }),
+      });
+      expect(await linked.json()).toEqual({ linked: 1 });
+      const sameDoc = new KnowledgeStore(store.db).getDoc("scratch", "portable-note");
+      expect(sameDoc?.id).toBe(original?.id);
+      expect(sameDoc?.projectLinks).toEqual([projectId]);
+      expect(sameDoc?.scope).toBe("project");
+      expect(new KnowledgeStore(store.db).getDoc(projectId, "portable-note")).toBeNull();
+      const linkPath = "/api/projects/scratch/knowledge/portable-note/project-links";
+      const replaceLinks = (projectLinks: string[]) => app.request(linkPath, {
+        method: "PUT", headers: authenticated, body: JSON.stringify({ projectLinks }),
+      });
+      expect((await replaceLinks(["unknown-project"])).status).toBe(400);
+      expect((await replaceLinks([])).status).toBe(200);
+      const cleared = new KnowledgeStore(store.db).getDoc("scratch", "portable-note");
+      expect(cleared?.projectLinks).toEqual([]);
+      expect(cleared?.sourceRepo).toBe("github.com/acme/portable");
+      expect(cleared?.sourceAuthor).toBe(pending?.sourceAuthor);
+      const forbiddenGlobal = await app.request("/api/knowledge/propose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-standup-write-token": token },
+        body: JSON.stringify({
+          cwd: worktree, project: GLOBAL_PROJECT_ID, slug: "shared-note", title: "Shared note",
+          body: "This untracked contribution cannot silently reach other projects.",
+        }),
+      });
+      expect(forbiddenGlobal.status).toBe(403);
+      const otherSession = randomUUID();
+      createSession(store.db, {
+        id: otherSession, projectId, title: "", cwd: worktree, status: "running",
+      });
+      assignSessionOwner(store.db, otherSession, "different-user");
+      const forbidden = await app.request("/api/knowledge/propose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-standup-write-token": token },
+        body: JSON.stringify({
+          session_id: otherSession, cwd: worktree, slug: "spoofed-note", title: "Spoofed note",
+          body: "A local credential cannot impersonate a different session owner.",
+        }),
+      });
+      expect(forbidden.status).toBe(403);
+    } finally {
+      server.stop(true);
+      setLocalWriteToken(undefined);
+      if (oldToken === undefined) delete process.env.STANDUP_WRITE_TOKEN;
+      else process.env.STANDUP_WRITE_TOKEN = oldToken;
+      store.close();
+    }
   });
 
   test("accepts a session inside a running ordinary (non-bootstrap) launch and writes an agent draft", async () => {
