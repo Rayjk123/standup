@@ -570,6 +570,11 @@ export interface KnowledgeDoc {
   embedding?: number[];
   updatedAt: Date;
   filePath: string;
+  /** Optional relevance tags. They never grant access to the document. */
+  projectLinks?: string[];
+  /** Protocol- and credential-free key for the repository the doc came from. */
+  sourceRepo?: string;
+  sourceAuthor?: string;
   // Provenance, carried in frontmatter when a draft is accepted (see
   // acceptDraftFile). NULL for a human-authored doc — Step 6's staleness
   // check keys "is this generated" off exactly that distinction, so this
@@ -711,6 +716,9 @@ export interface KnowledgeChunk {
 export interface KnowledgeFrontmatter {
   title?: string;
   tags?: string[];
+  project_links?: string[];
+  source_repo?: string;
+  source_author?: string;
   generated_from_sha?: string;
   generated_at?: string;
   // Explicit graph edges — `edges:` is accepted as an alias for `related:`.
@@ -825,6 +833,9 @@ export interface KnowledgeDraft {
   tags?: string[];
   filePath: string;
   updatedAt: Date;
+  projectLinks?: string[];
+  sourceRepo?: string;
+  sourceAuthor?: string;
   generatedFromSha?: string;
   generatedAt?: string;
   generatedByLaunchId?: string;

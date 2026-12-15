@@ -204,6 +204,7 @@ export async function rehomeSessionKnowledge(
   const docs = await listKnowledgeFiles(knowledgeDir, SCRATCH);
   for (const doc of docs) {
     if (!doc.sourceSessionId || !authors.has(doc.sourceSessionId)) continue;
+    if (doc.sourceRepo || doc.projectLinks !== undefined) continue;
     const outcome = await moveDocFile(knowledgeDir, SCRATCH, projectId, doc.slug);
     if (outcome === "exists") result.collisions.push(doc.slug);
     if (outcome !== "moved") continue;

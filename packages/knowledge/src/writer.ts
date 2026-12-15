@@ -8,6 +8,7 @@ import { accountIdsRedactedFor, redactOptionsFor, redactSecrets } from "./redact
 import { frontmatterBody, spliceBody, spliceFrontmatter, type FrontmatterPatch } from "./frontmatter-splice.js";
 import { HISTORY_SUBDIR, historySlugOf, historyStamp, normalizeInstant } from "./temporal.js";
 import type { KnowledgeFrontmatter, OriginClass, Scope, SourceKind } from "./types.js";
+import { readProjectLinks, repositoryKey } from "./project-links.js";
 
 /**
  * File-level CRUD for knowledge docs.
@@ -22,6 +23,9 @@ export interface KnowledgeDocInput {
   title: string;
   body: string;
   tags?: string[];
+  projectLinks?: string[];
+  sourceRepo?: string;
+  sourceAuthor?: string;
   // Explicit graph edges (`related:` in frontmatter), each a `slug` or
   // `projectId/slug` target. The graph compile pass turns these into
   // knowledge_edges; markdown stays authoritative. Written only when present,
@@ -68,6 +72,9 @@ export interface KnowledgeDocFile {
   body: string;
   tags: string[];
   updatedAt: Date;
+  projectLinks?: string[];
+  sourceRepo?: string;
+  sourceAuthor?: string;
   generatedFromSha?: string;
   generatedAt?: string;
   // Explicit graph edges (`related:`/`edges:`) and provenance (trust class +
@@ -170,6 +177,16 @@ function assertSafeIds(projectId: string, slug: string): void {
   }
 }
 
+function projectMetadata(doc: Pick<KnowledgeDocInput, "projectLinks" | "sourceRepo" | "sourceAuthor">) {
+  const links = readProjectLinks(doc.projectLinks);
+  const source = repositoryKey(doc.sourceRepo);
+  return {
+    ...(links !== undefined ? { project_links: links } : {}),
+    ...(source ? { source_repo: source } : {}),
+    ...(doc.sourceAuthor ? { source_author: doc.sourceAuthor } : {}),
+  };
+}
+
 function docPath(knowledgeDir: string, projectId: string, slug: string): string {
   assertSafeIds(projectId, slug);
   return join(knowledgeDir, projectId, `${slug}.md`);
@@ -227,6 +244,9 @@ export async function readKnowledgeFile(
     const frontmatter = data as {
       title?: string;
       tags?: string[];
+      project_links?: string[];
+      source_repo?: string;
+      source_author?: string;
       generated_from_sha?: string;
       generated_at?: string;
       related?: string[];
@@ -252,6 +272,9 @@ export async function readKnowledgeFile(
       // undefined (not ""), same empty-string-is-not-NULL discipline as
       // loader.ts — Step 6 keys "is this generated" off exactly this.
       generatedFromSha: frontmatter.generated_from_sha,
+      projectLinks: readProjectLinks(frontmatter.project_links),
+      sourceRepo: repositoryKey(frontmatter.source_repo),
+      sourceAuthor: typeof frontmatter.source_author === "string" ? frontmatter.source_author : undefined,
       generatedAt: frontmatter.generated_at,
       // `edges:` is an alias for `related:` (loader.ts honors both); either
       // names explicit graph edges. Provenance is read raw — undefined stays
@@ -319,6 +342,7 @@ export async function writeKnowledgeFile(
     title,
     ...(doc.tags?.length ? { tags: doc.tags } : {}),
     ...(doc.related?.length ? { related: doc.related } : {}),
+    ...projectMetadata(doc),
     ...(doc.generatedFromSha ? { generated_from_sha: doc.generatedFromSha } : {}),
     ...(doc.generatedAt ? { generated_at: doc.generatedAt } : {}),
     ...(doc.originClass ? { origin_class: doc.originClass } : {}),
@@ -563,6 +587,7 @@ export async function writeDraftFile(
     title,
     ...(draft.tags?.length ? { tags: draft.tags } : {}),
     ...(draft.related?.length ? { related: draft.related } : {}),
+    ...projectMetadata(draft),
     ...(draft.generatedFromSha ? { generated_from_sha: draft.generatedFromSha } : {}),
     ...(draft.generatedAt ? { generated_at: draft.generatedAt } : {}),
     ...(draft.generatedByLaunchId ? { generated_by_launch_id: draft.generatedByLaunchId } : {}),

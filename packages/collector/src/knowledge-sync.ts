@@ -302,6 +302,11 @@ export class KnowledgeSync {
             doc.ownerUser
           );
         }
+        if (existing.sourceRepo !== doc.sourceRepo ||
+            existing.sourceAuthor !== doc.sourceAuthor ||
+            JSON.stringify(existing.projectLinks) !== JSON.stringify(doc.projectLinks)) {
+          this.store.reconcileProjectMetadata(doc);
+        }
         // Chunks an unchanged doc is missing or holds at another chunker
         // version (a provider enabled later, an embedding that failed, a
         // chunker change) are left to the background backfill: a sync runs in

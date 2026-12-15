@@ -29,6 +29,7 @@ import {
 import { useThemeName } from "../hooks/useTheme";
 import { Markdown } from "./Markdown";
 import { KnowledgePanel } from "./KnowledgePanel";
+import { KnowledgeProjectLinks } from "./KnowledgeProjectLinks";
 import {
   nodeMatchesSearch,
   buildNeighbors,
@@ -383,20 +384,37 @@ function BrowseTab({
   onOpenDoc?: (projectId: string, slug: string) => void;
 }) {
   const scoped = projects.find((p) => p.id === scope);
+  const [inspect, setInspect] = useState<{ projectId: string; slug: string; title: string } | null>(null);
+  useEffect(() => setInspect(null), [scope]);
 
   return (
     <div style={{ height: "100%", overflowY: "auto" }}>
       {scope && scoped ? (
         // A single project reuses the full corpus panel — search, the bootstrap
         // trigger, and drafts/accept/discard/revise all keep working unchanged.
-        <KnowledgePanel
-          projectId={scope}
-          repos={scoped.repos}
-          knowledgeScope={scoped.knowledgeScope}
-          draftSignal={draftSignal}
-          openSlug={openSlug}
-          onOpenConsumed={onOpenConsumed}
-        />
+        <>
+          <div hidden={inspect !== null}>
+            <KnowledgePanel
+              projectId={scope}
+              projects={projects}
+              repos={scoped.repos}
+              knowledgeScope={scoped.knowledgeScope}
+              draftSignal={draftSignal}
+              openSlug={openSlug}
+              onOpenConsumed={onOpenConsumed}
+              onInspect={setInspect}
+            />
+          </div>
+          {inspect && (
+            <DocInspect
+              projectId={inspect.projectId}
+              slug={inspect.slug}
+              fallbackTitle={inspect.title}
+              projects={projects}
+              onClose={() => setInspect(null)}
+            />
+          )}
+        </>
       ) : (
         <CrossProjectSearch projects={projects} onOpenDoc={onOpenDoc} />
       )}
@@ -592,7 +610,14 @@ function DocInspect({
   onClose: () => void;
 }) {
   const themeName = useThemeName();
-  const [doc, setDoc] = useState<{ title?: string; body?: string; tags?: string[] } | null>(null);
+  const [doc, setDoc] = useState<{
+    title?: string;
+    body?: string;
+    tags?: string[];
+    projectLinks?: string[];
+    sourceRepo?: string;
+    generatedFromSha?: string;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
 
@@ -678,6 +703,17 @@ function DocInspect({
         </div>
       )}
 
+      {doc && (
+        <div style={{ marginTop: 12 }}>
+          <KnowledgeProjectLinks
+            key={`${projectId}/${slug}`}
+            projectId={projectId}
+            slug={slug}
+            metadata={doc}
+            projects={projects}
+          />
+        </div>
+      )}
       <div style={{ marginTop: 16 }}>
         {loading ? (
           <div style={{ fontSize: 12, color: theme.faint }}>Loading…</div>

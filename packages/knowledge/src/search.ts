@@ -47,12 +47,16 @@ import {
 import { rerankHead, type RerankOptions } from "./rerank.js";
 import { collapseDuplicateHits, type MirrorProjects } from "./duplicate-hits.js";
 import { isClosedAt, isValidAt, normalizeInstant } from "./temporal.js";
+import { decodeProjectLinks } from "./project-links.js";
 
 export interface SearchResult {
   /** Stable doc id — the handle graph_neighbors takes. */
   id: string;
   /** The project this doc lives in; may differ from the searching project. */
   projectId: string;
+  /** Explicit relevance links, independent of the canonical project and audience. */
+  projectLinks?: string[];
+  sourceRepo?: string;
   slug: string;
   title: string;
   excerpt: string;
@@ -647,7 +651,8 @@ export async function searchKnowledge(
       isLocal,
       opts.textWeight,
       opts.embeddingWeight,
-      weights
+      weights,
+      projectId
     ),
     {
       mirrors,
@@ -1279,10 +1284,15 @@ function ftsCandidates(
   projectIds?: readonly string[],
   sourceKinds?: readonly SourceKind[],
   audience?: ScopeAudience,
-  owners?: readonly string[]
+  owners?: readonly string[],
+  linkedProject?: string
 ): SearchResult[] {
   const scoped = projectIds !== undefined;
-  const projectClause = scoped ? ` AND k.project_id IN (${projectIds.map(() => "?").join(", ")})` : "";
+  const matchProject = scoped ? `k.project_id IN (${projectIds.map(() => "?").join(", ")})` : "";
+  const matchLink = linkedProject
+    ? " OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(k.project_links_json) THEN k.project_links_json END) WHERE value = ?)"
+    : "";
+  const projectClause = matchProject ? ` AND (${matchProject}${matchLink})` : "";
   const kindFiltered = sourceKinds !== undefined && sourceKinds.length > 0;
   // Push the kind restriction into SQL so product/spec candidates are drawn
   // from their own pool, not sliced out of a mixed top-N a majority kind fills.
@@ -1297,6 +1307,7 @@ function ftsCandidates(
   const ownerFilter = owners ? ownerFilterSql(owners, "k") : null;
   const params: (string | number)[] = [ftsQuery];
   if (scoped) params.push(...projectIds);
+  if (scoped && linkedProject) params.push(linkedProject);
   if (kindFiltered) params.push(...sourceKinds);
   if (scopeGate) params.push(...scopeGate.params);
   if (ownerFilter) params.push(...ownerFilter.params);
@@ -1389,11 +1400,11 @@ function searchText(
   // would drop a current-project doc that sits just outside that window even
   // when the boost would have pulled it into the final results — the common
   // "search my own project" case. Fetch the current project's own window too
-  // and union, so the boost always has its candidates to act on. The scope
+  // and union, including explicitly linked docs, so the boost has candidates to act on. The scope
   // gate / owner filter ride into BOTH windows so the union is already
   // in-scope; the global window then spans every project's in-audience docs.
   const global = ftsCandidates(db, ftsQuery, query, limit, undefined, sourceKinds, audience, owners);
-  const own = ftsCandidates(db, ftsQuery, query, limit, [projectId], sourceKinds, audience, owners);
+  const own = ftsCandidates(db, ftsQuery, query, limit, [projectId], sourceKinds, audience, owners, projectId);
   return unionById(global, own);
 }
 
@@ -1864,6 +1875,8 @@ interface CandidateFacts {
   /** valid_to, when the doc's validity interval has one (see temporal.ts). */
   validTo?: string;
   scope: Scope;
+  projectLinks?: string[];
+  sourceRepo?: string;
   writtenAt?: string;
   chunkCount: number;
   contradiction?: ContradictionState;
@@ -1877,6 +1890,8 @@ interface CandidateFactRow {
   updated_at: string | null;
   disputes_json: string | null;
   tags_json: string | null;
+  project_links_json: string | null;
+  source_repo: string | null;
   valid_to: string | null;
   chunks: number;
 }
@@ -2039,6 +2054,7 @@ function candidateFacts(
   const rows = db
     .query(
       `SELECT k.id, k.project_id, k.scope, k.generated_at, k.updated_at, k.disputes_json, k.tags_json, k.valid_to,
+              k.project_links_json, k.source_repo,
               (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.knowledge_id = k.id) AS chunks
        FROM knowledge k WHERE k.id IN ${inIds}`
     )
@@ -2124,6 +2140,8 @@ function candidateFacts(
       supersededTag: hasSupersededTag(row?.tags_json ?? null),
       ...(row?.valid_to ? { validTo: row.valid_to } : {}),
       scope: (row?.scope as Scope | null) ?? DEFAULT_SCOPE,
+      projectLinks: decodeProjectLinks(row?.project_links_json),
+      ...(row?.source_repo ? { sourceRepo: row.source_repo } : {}),
       ...(writtenAt ? { writtenAt } : {}),
       chunkCount: row?.chunks ?? 0,
       ...(contradiction ? { contradiction } : {}),
@@ -2204,6 +2222,8 @@ function withFacts(hit: FusedHit, facts: CandidateFacts | undefined): FusedHit {
     relevance: relevanceOf(facts.signals),
     relevanceSignals: facts.signals,
     scope: facts.scope,
+    ...(facts.projectLinks !== undefined ? { projectLinks: facts.projectLinks } : {}),
+    ...(facts.sourceRepo !== undefined ? { sourceRepo: facts.sourceRepo } : {}),
     layer,
     chunkCount: facts.chunkCount,
     ...(facts.writtenAt ? { writtenAt: facts.writtenAt } : {}),
@@ -2253,7 +2273,8 @@ function rankCandidates(
   isLocal: (projectId: string) => boolean,
   textWeight: number,
   embeddingWeight: number,
-  weights: RankWeights
+  weights: RankWeights,
+  projectId: string
 ): SearchResult[] {
   const now = new Date();
   const scored = candidates.map(({ rrf, titleMatch, ...hit }) => {
@@ -2264,7 +2285,7 @@ function rankCandidates(
         relevance: hit.relevance ?? hit.rawScore ?? 0,
         chunks: hit.chunkCount ?? 0,
         titleMatch,
-        local: isLocal(hit.projectId),
+        local: isLocal(hit.projectId) || hit.projectLinks?.includes(projectId) === true,
         trust: trustMultiplier(hit, now),
       },
       weights

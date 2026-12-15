@@ -49,6 +49,7 @@ import { chunkMarkdown, CHUNKER_VERSION } from "./embeddings.js";
 import { SUPERSEDED_BY_PREFIX, SUPERSEDED_TAG, normalizeInstant, supersededByFromDisputes } from "./temporal.js";
 import { redactOptionsFor, redactSecrets, stricterRedactOptions } from "./redact.js";
 import { GLOBAL_PROJECT_ID } from "@standup/shared";
+import { decodeProjectLinks, readProjectLinks, repositoryKey } from "./project-links.js";
 
 // Standalone FTS5 table (not external-content) so upserts are a plain
 // delete+insert keyed on the UNINDEXED id column, with no dependency on rowid
@@ -292,6 +293,9 @@ export class KnowledgeStore {
         generated_from_sha TEXT,
         generated_at TEXT,
         related_json TEXT,
+        project_links_json TEXT,
+        source_repo TEXT,
+        source_author TEXT,
         -- Provenance. Fail-closed: a row of unknown origin is 'untrusted', so
         -- nothing launders into an agent's context by omission. Trusted write
         -- paths stamp a higher class explicitly.
@@ -417,6 +421,9 @@ export class KnowledgeStore {
         -- Provenance, stamped by the collector rather than the agent.
         generated_from_sha TEXT,
         generated_at TEXT,
+        project_links_json TEXT,
+        source_repo TEXT,
+        source_author TEXT,
         generated_by_launch_id TEXT,
 
         -- Review state. 'pending' is the only state a row lives in for long:
@@ -739,6 +746,9 @@ export class KnowledgeStore {
       "generated_from_sha",
       "generated_at",
       "related_json",
+      "project_links_json",
+      "source_repo",
+      "source_author",
       "source_session_id",
       "last_verified_at",
     ]) {
@@ -890,7 +900,7 @@ export class KnowledgeStore {
     // dropping it; a draft that asserts none keeps NULL and the accepted doc
     // picks the scope up from the draft frontmatter (or the loader default) on
     // accept.
-    for (const col of ["scope", "owner_user"]) {
+    for (const col of ["scope", "owner_user", "project_links_json", "source_repo", "source_author"]) {
       if (!drafts.has(col)) {
         this.db.exec(`ALTER TABLE knowledge_drafts ADD COLUMN ${col} TEXT`);
       }
@@ -900,6 +910,9 @@ export class KnowledgeStore {
     // above, because an older table gains owner_user only there.
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_knowledge_scope_owner ON knowledge(scope, owner_user)"
+    );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_knowledge_source_repo ON knowledge(source_repo) WHERE source_repo IS NOT NULL"
     );
   }
 
@@ -1277,6 +1290,15 @@ export class KnowledgeStore {
     this.refreshDocVectors(projectId, slug);
   }
 
+  /** Sync project metadata without changing the content or its embeddings. */
+  reconcileProjectMetadata(doc: KnowledgeDoc): void {
+    this.db.run(
+      `UPDATE knowledge SET project_links_json = ?, source_repo = ?, source_author = ?
+       WHERE project_id = ? AND slug = ?`,
+      [projectLinksJson(doc.projectLinks), repositoryKey(doc.sourceRepo) ?? null, doc.sourceAuthor ?? null, doc.projectId, doc.slug]
+    );
+  }
+
   /**
    * Records that `writer` wrote the doc as it now stands (writer-stamp.ts).
    * Only a caller that has itself established who is writing may call this,
@@ -1366,8 +1388,8 @@ export class KnowledgeStore {
     };
     const stored = this.db
       .query(
-        `INSERT INTO knowledge (id, project_id, slug, title, body, tags_json, embedding_json, file_path, updated_at, generated_from_sha, generated_at, related_json, origin_class, source_session_id, source_kind, confidence, last_verified_at, half_life_days, scope, owner_user, content_hash, content_first_seen)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO knowledge (id, project_id, slug, title, body, tags_json, embedding_json, file_path, updated_at, generated_from_sha, generated_at, related_json, origin_class, source_session_id, source_kind, confidence, last_verified_at, half_life_days, scope, owner_user, content_hash, content_first_seen, project_links_json, source_repo, source_author)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id, slug) DO UPDATE SET
            content_first_seen = CASE
              WHEN knowledge.content_first_seen IS NOT NULL
@@ -1394,6 +1416,9 @@ export class KnowledgeStore {
            half_life_days = excluded.half_life_days,
            scope = excluded.scope,
            owner_user = excluded.owner_user,
+           project_links_json = excluded.project_links_json,
+           source_repo = excluded.source_repo,
+           source_author = excluded.source_author,
            -- A writer stamp survives only a rewrite of the very content it was
            -- given for (a re-sync of an unchanged file); any other write is
            -- not that writer's, so the row loses it.
@@ -1433,6 +1458,9 @@ export class KnowledgeStore {
         // body keeps its clock (the CASE above).
         contentHash(doc.body),
         isoTimestamp(doc.generatedAt) ?? doc.updatedAt.toISOString(),
+        projectLinksJson(doc.projectLinks),
+        repositoryKey(doc.sourceRepo) ?? null,
+        doc.sourceAuthor ?? null,
         doc.updatedAt.toISOString(),
         writerStampDigest(columns)
       ) as { id: string };
@@ -2252,6 +2280,16 @@ export class KnowledgeStore {
     return rows.map(rowToDoc);
   }
 
+  /** Find candidate notes for an explicit project association. The caller applies its audience filter. */
+  getDocsBySourceRepo(sourceRepo: string): KnowledgeDoc[] {
+    const key = repositoryKey(sourceRepo);
+    if (key === undefined) return [];
+    const rows = this.db
+      .query("SELECT * FROM knowledge WHERE source_repo = ? ORDER BY project_id, slug")
+      .all(key) as DocRow[];
+    return rows.map(rowToDoc);
+  }
+
   /**
    * Every doc across every project — the input the graph compile pass folds
    * over. Deliberately unscoped: co-citation and provenance edges are only
@@ -2736,8 +2774,8 @@ export class KnowledgeStore {
          (id, project_id, slug, title, body, tags_json, file_path,
           generated_from_sha, generated_at, generated_by_launch_id,
           replaces_slug, source_kind, confidence, last_verified_at,
-          half_life_days, scope, owner_user, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          half_life_days, scope, owner_user, updated_at, project_links_json, source_repo, source_author)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(project_id, slug) DO UPDATE SET
          title = excluded.title,
          body = excluded.body,
@@ -2753,6 +2791,9 @@ export class KnowledgeStore {
          half_life_days = excluded.half_life_days,
          scope = excluded.scope,
          owner_user = excluded.owner_user,
+         project_links_json = excluded.project_links_json,
+         source_repo = excluded.source_repo,
+         source_author = excluded.source_author,
          updated_at = excluded.updated_at`,
       [
         draft.id,
@@ -2773,6 +2814,9 @@ export class KnowledgeStore {
         draft.scope ?? null,
         draft.ownerUser ?? null,
         draft.updatedAt.toISOString(),
+        projectLinksJson(draft.projectLinks),
+        repositoryKey(draft.sourceRepo) ?? null,
+        draft.sourceAuthor ?? null,
       ]
     );
   }
@@ -3252,6 +3296,9 @@ interface DocRow {
   generated_from_sha: string | null;
   generated_at: string | null;
   related_json: string | null;
+  project_links_json: string | null;
+  source_repo: string | null;
+  source_author: string | null;
   origin_class: string | null;
   source_session_id: string | null;
   source_kind: string | null;
@@ -3317,6 +3364,11 @@ function parsedTags(json: string | null): string[] {
   }
 }
 
+function projectLinksJson(links: string[] | undefined): string | null {
+  const normalized = readProjectLinks(links);
+  return normalized === undefined ? null : JSON.stringify(normalized);
+}
+
 function parsedDisputes(json: string | null): Array<{ claim?: unknown }> {
   try {
     const disputes = json ? JSON.parse(json) : [];
@@ -3352,6 +3404,9 @@ function rowToDoc(row: DocRow): KnowledgeDoc {
     generatedAt: row.generated_at ?? undefined,
     contentFirstSeen: row.content_first_seen ?? undefined,
     related: row.related_json ? JSON.parse(row.related_json) : undefined,
+    projectLinks: decodeProjectLinks(row.project_links_json),
+    sourceRepo: row.source_repo ?? undefined,
+    sourceAuthor: row.source_author ?? undefined,
     // Fail-closed read too: a NULL (legacy row before the column existed)
     // reads as 'untrusted', never as a trusted class.
     originClass: (row.origin_class as OriginClass) ?? "untrusted",
@@ -3393,6 +3448,9 @@ interface DraftRow {
   half_life_days: number | null;
   scope: string | null;
   owner_user: string | null;
+  project_links_json: string | null;
+  source_repo: string | null;
+  source_author: string | null;
   updated_at: string;
   verdict: string;
   disputes_json: string | null;
@@ -3417,6 +3475,9 @@ function rowToDraft(row: DraftRow): KnowledgeDraft {
     halfLifeDays: row.half_life_days ?? undefined,
     scope: (row.scope as Scope) ?? undefined,
     ownerUser: row.owner_user ?? undefined,
+    projectLinks: decodeProjectLinks(row.project_links_json),
+    sourceRepo: row.source_repo ?? undefined,
+    sourceAuthor: row.source_author ?? undefined,
     updatedAt: new Date(row.updated_at),
     verdict: (row.verdict as KnowledgeDraft["verdict"]) ?? "unverified",
     disputes: row.disputes_json ? JSON.parse(row.disputes_json) : [],

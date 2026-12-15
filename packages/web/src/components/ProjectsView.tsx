@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import type { Project, ProjectWithCounts } from "@standup/shared";
 import { LuArrowRight } from "react-icons/lu";
 import { theme } from "./theme";
 import { ProjectIcon, ProjectAvatar } from "./ProjectIcon";
 import { ProjectEditor } from "./ProjectEditor";
+import { ProjectKnowledgeOffer } from "./ProjectKnowledgeOffer";
 import { ReviewSettings } from "./ReviewSettings";
 import { ProjectPersonalization } from "./ProjectPersonalization";
 import { OrchestrationProfiles } from "./OrchestrationProfiles";
@@ -39,7 +40,17 @@ export function ProjectsView({
   // null = not editing; "" = creating a new project; otherwise a project id.
   const [editing, setEditing] = useState<string | null>(null);
 
+  const [knowledgeOffer, setKnowledgeOffer] = useState<{
+    id: string;
+    name: string;
+    afterRegistration?: boolean;
+  } | null>(null);
+
   const openProject = projects.find((p) => p.id === selectedProjectId);
+  const finishKnowledgeOffer = useCallback(() => {
+    if (knowledgeOffer) navigate(`/projects/p/${encodeURIComponent(knowledgeOffer.id)}`);
+    setKnowledgeOffer(null);
+  }, [knowledgeOffer, navigate]);
 
   return (
     <div style={{ display: "flex", height: "100%" }}>
@@ -58,7 +69,11 @@ export function ProjectsView({
           return (
             <button
               key={project.id}
-              onClick={() => setSelectedProject(project.id)}
+              onClick={() => {
+                setKnowledgeOffer(null);
+                setEditing(null);
+                setSelectedProject(project.id);
+              }}
               style={{
                 width: "100%",
                 textAlign: "left",
@@ -99,7 +114,10 @@ export function ProjectsView({
         })}
 
         <button
-          onClick={() => setEditing("")}
+          onClick={() => {
+            setKnowledgeOffer(null);
+            setEditing("");
+          }}
           style={{
             width: "100%",
             textAlign: "left",
@@ -130,13 +148,32 @@ export function ProjectsView({
           flexDirection: "column",
         }}
       >
-        {editing !== null ? (
+        {knowledgeOffer ? (
+          <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+            <ProjectKnowledgeOffer
+              key={knowledgeOffer.id}
+              projectId={knowledgeOffer.id}
+              projectName={knowledgeOffer.name}
+              afterRegistration={knowledgeOffer.afterRegistration}
+              onFinish={finishKnowledgeOffer}
+            />
+          </div>
+        ) : editing !== null ? (
           <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
             <ProjectEditor
               project={editing ? projects.find((p) => p.id === editing) : undefined}
               onSave={async (patch) => {
                 const result = await onSaveProject(editing || null, patch);
-                if (!result.error) setEditing(null);
+                if (!result.error) {
+                  setEditing(null);
+                  if (editing === "" && patch.id) {
+                    if (patch.repos?.length) {
+                      setKnowledgeOffer({ id: patch.id, name: patch.name ?? patch.id, afterRegistration: true });
+                    } else {
+                      setSelectedProject(patch.id);
+                    }
+                  }
+                }
                 return result;
               }}
               onDelete={
@@ -208,6 +245,24 @@ export function ProjectsView({
                   : "Knowledge"}
                 <LuArrowRight />
               </button>
+              {openProject.repos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setKnowledgeOffer({ id: openProject.id, name: openProject.name })}
+                  style={{
+                    marginLeft: 8,
+                    fontSize: 12,
+                    color: theme.dim,
+                    background: "none",
+                    border: `1px solid ${theme.edge}`,
+                    borderRadius: 6,
+                    padding: "5px 10px",
+                    cursor: "pointer",
+                  }}
+                >
+                  Find knowledge from repos
+                </button>
+              )}
             </div>
 
             <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>

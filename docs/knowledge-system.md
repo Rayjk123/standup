@@ -36,6 +36,24 @@ regression gate that every change to ranking, scoping or injection must pass. Kn
 - Personal-layer containment is the primary control; the redactor is defense in depth.
 - Personal content is withheld from distilled drafts and from shared `propose_knowledge` bodies.
 
+### Repository notes and project links
+
+An authenticated session can propose durable knowledge while working in a repository
+that Standup does not monitor. The note is attributed to its author. When available,
+the source repository and commit identify the code the note describes.
+
+A note can have zero, one, or several project links. Scope determines who can retrieve
+it. Among the notes a caller can retrieve, an explicit link helps Standup rank that
+note for the linked project. In a project's **Knowledge** tab, turn on
+**Search across projects and prioritize links to this project** to see this
+ranking in the console.
+
+When you register a project, the console checks for notes from its repositories and
+offers to link the ones you choose. You can also open **Find knowledge from repos** in
+the project's settings later. The original notes keep their identity and scope. Open
+a note's details in **Knowledge** to view its repository, commit, and project links.
+Use **Edit project links** to add or remove links.
+
 ### Ranking and gates
 
 - Relevance is batch-independent, calibrated per corpus at index time and stored with the fingerprint.

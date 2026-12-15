@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 import { HISTORY_SUBDIR, historySlugOf, normalizeInstant } from "./temporal.js";
 import { randomUUID } from "crypto";
+import { readProjectLinks, repositoryKey } from "./project-links.js";
 
 const DRAFTS_SUBDIR = ".drafts";
 // Name prefix of the fence files flushWatchEvents writes at the top of the
@@ -141,6 +142,9 @@ export class KnowledgeLoader {
           // skip re-embedding unchanged files on every lazy resync.
           updatedAt: fileStat.mtime,
           filePath,
+          projectLinks: readProjectLinks(frontmatter.project_links),
+          sourceRepo: repositoryKey(frontmatter.source_repo),
+          sourceAuthor: typeof frontmatter.source_author === "string" ? frontmatter.source_author : undefined,
           // Carried over when acceptDraftFile moves a draft up — undefined
           // (not "") for a human-authored doc, per the empty-string-is-not-
           // NULL gotcha in runbook.md.
@@ -235,6 +239,9 @@ export class KnowledgeLoader {
           filePath,
           updatedAt: fileStat.mtime,
           generatedFromSha: frontmatter.generated_from_sha,
+          projectLinks: readProjectLinks(frontmatter.project_links),
+          sourceRepo: repositoryKey(frontmatter.source_repo),
+          sourceAuthor: typeof frontmatter.source_author === "string" ? frontmatter.source_author : undefined,
           generatedAt: coerceTimestamp(frontmatter.generated_at),
           generatedByLaunchId: frontmatter.generated_by_launch_id,
           replacesSlug: frontmatter.replaces_slug,
